@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     SERVING_MODEL_TXT_KEY: str = "serving/lightgbm_tfidf_svd.txt"
     SERVING_ENCODERS_KEY: str = "serving/encoders.pkl"
 
+    # Optional local paths (dev/testing without S3 download). When both are set,
+    # lgb_service loads directly from disk and leaves S3 untouched.
+    SERVING_MODEL_TXT_PATH: str = ""
+    SERVING_ENCODERS_PATH: str = ""
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 

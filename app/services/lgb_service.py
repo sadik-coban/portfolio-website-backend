@@ -106,31 +106,62 @@ def _load_native():
                 pass
 
 
+def _load_local_native():
+    """Load native LightGBM booster (.txt) + encoders pickle from local disk paths."""
+    import lightgbm as lgb
+    booster = lgb.Booster(model_file=settings.SERVING_MODEL_TXT_PATH)
+    with open(settings.SERVING_ENCODERS_PATH, "rb") as f:
+        encoders = pickle.load(f)
+    return {"model": booster, **encoders}
+
+
+def _prepare_bundle(bundle: dict) -> dict:
+    """Compile bundled LightGBM text model string(s) once on load."""
+    scale_mdl = bundle.get("CONFORMAL_SCALE_MODEL")
+    if isinstance(scale_mdl, str):
+        import lightgbm as lgb
+        bundle["_scale_booster"] = lgb.Booster(model_str=scale_mdl)
+    elif hasattr(scale_mdl, "predict"):
+        bundle["_scale_booster"] = scale_mdl
+    return bundle
+
+
 def load_model(force: bool = False):
-    """Load the serving bundle into memory (download from S3 once). Thread-safe.
-    Prefers the native (.txt + encoders.pkl) pair when both keys are configured;
-    otherwise falls back to the combined pickle (unchanged default)."""
+    """Load the serving bundle into memory (local disk paths or S3 once). Thread-safe.
+    Prefers SERVING_MODEL_TXT_PATH + SERVING_ENCODERS_PATH when both are configured;
+    otherwise prefers the S3 native (.txt + encoders.pkl) pair; else combined pickle."""
     global _BUNDLE
     if _BUNDLE is not None and not force:
         return _BUNDLE
     with _LOCK:
         if _BUNDLE is not None and not force:
             return _BUNDLE
+        use_local = bool(settings.SERVING_MODEL_TXT_PATH and settings.SERVING_ENCODERS_PATH)
         use_native = bool(settings.SERVING_MODEL_TXT_KEY and settings.SERVING_ENCODERS_KEY)
-        bundle = _load_native() if use_native else _load_pickle()
+        if use_local:
+            bundle = _load_local_native()
+        elif use_native:
+            bundle = _load_native()
+        else:
+            bundle = _load_pickle()
         _assert_bundle_has_interval(bundle)
+        _prepare_bundle(bundle)
         _BUNDLE = bundle
     return _BUNDLE
 
 
 def _assert_bundle_has_interval(bundle) -> None:
-    """The price band comes from the bundle (CONFORMAL_Q), not from a constant here, so a bundle
-    without it can't quote an interval that matches the model it ships with — refuse it."""
+    """Ensure the bundle carries either the adaptive scale conformal fields or CONFORMAL_Q."""
+    has_scale = bool(
+        bundle.get("CONFORMAL_SCALE_MODEL")
+        and isinstance(bundle.get("CONFORMAL_K"), (int, float))
+        and bundle.get("CONFORMAL_SCALE_COLS")
+    )
     q = bundle.get("CONFORMAL_Q")
-    if not isinstance(q, (int, float)) or not 0 < q < 1:
+    if not has_scale and (not isinstance(q, (int, float)) or not 0 < q < 1):
         raise RuntimeError(
-            f"Serving bundle has no usable CONFORMAL_Q (got {q!r}); the 90% interval is read from "
-            "encoders.pkl. Point SERVING_ENCODERS_KEY at an encoders.pkl written by 07_final_model."
+            f"Serving bundle has no usable conformal interval fields (CONFORMAL_Q={q!r}). "
+            "Point SERVING_ENCODERS_KEY at an encoders.pkl written by 07_final_model."
         )
 
 
@@ -153,7 +184,10 @@ def predict_price(inp: dict) -> dict:
     row: dict = {}
     for c in b["CAT"]:
         m = cm[c]
-        v = str(inp.get(c, "")).strip()
+        raw_v = inp.get(c)
+        v = str(raw_v).strip() if raw_v is not None else ""
+        if not v:
+            v = "missing"
         key = v.lower() if c == "brand" else v
         row[c] = m.get(key, -1)  # unseen category → -1
     for c in b["NUM"]:
@@ -161,8 +195,8 @@ def predict_price(inp: dict) -> dict:
             row[c] = float(inp.get(c) if inp.get(c) not in (None, "") else 0)
         except (TypeError, ValueError):
             row[c] = 0.0
-    me = _embed(b, "model", str(inp.get("model", "")))
-    se = _embed(b, "series", str(inp.get("series", "")))
+    me = _embed(b, "model", str(inp.get("model") or ""))
+    se = _embed(b, "series", str(inp.get("series") or ""))
     for i in range(len(me)):
         row[f"model_{i}"] = float(me[i])
     for i in range(len(se)):
@@ -173,35 +207,46 @@ def predict_price(inp: dict) -> dict:
     # in, so this adds no startup RAM while keeping the serving module import cheap.
     import pandas as pd
     X = pd.DataFrame([[row[c] for c in feat]], columns=feat)
-    raw = float(b["model"].predict(X)[0])
+    raw = float(np.clip(b["model"].predict(X)[0], 0.0, PRICE_CAP_LOG))
 
     # Support vehicle-adaptive scale interval + "N out of 10" confidence when bundled;
     # fall back cleanly to single CONFORMAL_Q for existing bundles.
-    scale_mdl = b.get("SCALE_MODEL")
-    scale_k = b.get("SCALE_K")
-    scale_scores = b.get("SCALE_SCORES")
+    scale_booster = b.get("_scale_booster")
+    if scale_booster is None and isinstance(b.get("CONFORMAL_SCALE_MODEL"), str):
+        _prepare_bundle(b)
+        scale_booster = b.get("_scale_booster")
+    scale_k = b.get("CONFORMAL_K")
+    scale_cols_spec = b.get("CONFORMAL_SCALE_COLS")
     confidence = None
-    if scale_mdl is not None and isinstance(scale_k, (int, float)):
-        comp_counts = b.get("COMPARABLES_TABLE") or {}
-        car_model = str(inp.get("model", ""))
-        car_age = int(float(row.get("vehicle_age", 0)))
+    if scale_booster is not None and isinstance(scale_k, (int, float)) and scale_cols_spec:
+        scale_cols = (
+            scale_cols_spec["columns"]
+            if isinstance(scale_cols_spec, dict)
+            else list(scale_cols_spec)
+        )
+        comp_counts = b.get("COMPARABLE_COUNTS") or {}
+        car_model = str(inp.get("model") or "").strip()
+        car_age = int(round(float(row.get("vehicle_age", 0))))
         n_comp = int(comp_counts.get((car_model, car_age), 0))
-        scale_cols = b.get("SCALE_COLS") or (b["CAT"] + b["NUM"] + ["log_pred", "comparables"])
         s_row = {**row, "log_pred": raw, "comparables": float(n_comp)}
         X_s = pd.DataFrame([[s_row[c] for c in scale_cols]], columns=scale_cols)
-        s_floor = float(b.get("S_FLOOR", 0.02))
-        s_val = max(s_floor, float(scale_mdl.predict(X_s)[0]))
+        s_floor = float(b.get("CONFORMAL_S_FLOOR", 0.02))
+        s_val = max(float(scale_booster.predict(X_s)[0]), s_floor)
         q = float(scale_k) * s_val
-        interval_kind = "scale"
-        if scale_scores is not None and len(scale_scores) > 0:
-            scores_arr = np.asarray(scale_scores, dtype=float)
-            p_hit = float(np.mean(scores_arr <= np.log1p(0.10) / s_val))
+        scores = b.get("CONFORMAL_SCORES")
+        within = float(b.get("CONFIDENCE_WITHIN", 0.10))
+        if scores is not None and len(scores) > 0:
+            scores_arr = np.asarray(scores, dtype=float)
+            p_hit = float(
+                np.searchsorted(scores_arr, np.log1p(within) / s_val, side="right")
+                / len(scores_arr)
+            )
             confidence = {
-                "within_percent": 10,
-                "probability_percent": round(100 * p_hit, 1),
-                "shown": min(9, int(np.floor(10 * p_hit))),
+                "within_percent": int(round(within * 100)),
+                "probability_percent": round(100.0 * p_hit, 1),
+                "shown": min(int(np.floor(10.0 * p_hit)), 9),
                 "comparables": n_comp,
-                "interval_kind": interval_kind,
+                "interval_kind": "scale",
             }
     else:
         q = float(b["CONFORMAL_Q"])
