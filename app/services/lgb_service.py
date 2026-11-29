@@ -174,15 +174,44 @@ def predict_price(inp: dict) -> dict:
     import pandas as pd
     X = pd.DataFrame([[row[c] for c in feat]], columns=feat)
     raw = float(b["model"].predict(X)[0])
-    q = float(b["CONFORMAL_Q"])
+
+    # Support vehicle-adaptive scale interval + "N out of 10" confidence when bundled;
+    # fall back cleanly to single CONFORMAL_Q for existing bundles.
+    scale_mdl = b.get("SCALE_MODEL")
+    scale_k = b.get("SCALE_K")
+    scale_scores = b.get("SCALE_SCORES")
+    confidence = None
+    if scale_mdl is not None and isinstance(scale_k, (int, float)):
+        comp_counts = b.get("COMPARABLES_TABLE") or {}
+        car_model = str(inp.get("model", ""))
+        car_age = int(float(row.get("vehicle_age", 0)))
+        n_comp = int(comp_counts.get((car_model, car_age), 0))
+        scale_cols = b.get("SCALE_COLS") or (b["CAT"] + b["NUM"] + ["log_pred", "comparables"])
+        s_row = {**row, "log_pred": raw, "comparables": float(n_comp)}
+        X_s = pd.DataFrame([[s_row[c] for c in scale_cols]], columns=scale_cols)
+        s_floor = float(b.get("S_FLOOR", 0.02))
+        s_val = max(s_floor, float(scale_mdl.predict(X_s)[0]))
+        q = float(scale_k) * s_val
+        interval_kind = "scale"
+        if scale_scores is not None and len(scale_scores) > 0:
+            scores_arr = np.asarray(scale_scores, dtype=float)
+            p_hit = float(np.mean(scores_arr <= np.log1p(0.10) / s_val))
+            confidence = {
+                "within_percent": 10,
+                "probability_percent": round(100 * p_hit, 1),
+                "shown": min(9, int(np.floor(10 * p_hit))),
+                "comparables": n_comp,
+                "interval_kind": interval_kind,
+            }
+    else:
+        q = float(b["CONFORMAL_Q"])
 
     def to_price(log_v: float) -> int:
         return int(round(float(np.expm1(np.clip(log_v, 0.0, PRICE_CAP_LOG)))))
 
     price = to_price(raw)
-    return {
+    out = {
         "price": price,
-        # 90% conformal interval: ± q in log space, so it is asymmetric in lira.
         "price_range": {
             "min": to_price(raw - q),
             "max": to_price(raw + q),
@@ -193,3 +222,6 @@ def predict_price(inp: dict) -> dict:
         "model": "LightGBM · TF-IDF+SVD",
         "currency": "TL",
     }
+    if confidence is not None:
+        out["confidence"] = confidence
+    return out
