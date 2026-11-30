@@ -1,5 +1,4 @@
 import os
-import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,15 +6,8 @@ from fastapi.responses import PlainTextResponse
 
 from app.core.config import settings
 from app.api.routes import router
-from app.services import bi_service, data_service, drift_service, lgb_service
+from app.services import bi_service, lgb_service
 from app.core.volume import reset_on_new_deploy
-
-
-def _warm_drift_cache() -> None:
-    try:
-        drift_service.warm_cache()
-    except Exception as e:
-        print(f"Drift cache warm stopped ({e}); remaining pairs will compute on first request.")
 
 
 @asynccontextmanager
@@ -56,19 +48,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"Data bootstrap failed ({e}); dashboard/drift need cars.duckdb on the volume.")
 
-    # Warm the in-memory caches so the FIRST user request is served from memory:
-    #  • bi_service.load_rows() — the 30K-row window-dedup build + columnar arrays
-    #  • data_service.get_snapshots() — the snapshot-date list (1 + 2N COUNT queries)
+    # Warm the BI in-memory rows so the FIRST dashboard request is served from memory.
     try:
         bi_service.load_rows()
-        data_service.get_snapshots()
-        print("BI rows + snapshots warmed into memory.")
+        print("BI rows warmed into memory.")
     except Exception as e:
         print(f"Warm-up skipped ({e}); caches will build lazily on first request.")
-
-    # Every drift answer, precomputed onto the volume — in the background, so the API serves
-    # from the first second; a request for a pair not written yet simply computes it.
-    threading.Thread(target=_warm_drift_cache, name="drift-cache-warm", daemon=True).start()
 
     yield
 
