@@ -53,27 +53,3 @@ class PricePredictInput(BaseModel):
 
     is_heavy_damaged: int = Field(0, ge=0, le=1)
 
-
-# ─── Drift response (/api/data-drift) ────────────────────────────────
-
-class HistogramBin(BaseModel):
-    """A single histogram bin for drift visualization."""
-    bin: float = Field(..., description="Center of the histogram bin")
-    ref_density: float = Field(..., description="Density value for the reference dataset")
-    curr_density: float = Field(..., description="Density value for the current dataset")
-
-
-class FeatureDriftResult(BaseModel):
-    """Drift analysis result for a single feature."""
-    feature: str = Field(..., description="Name of the numeric feature")
-    drift_detected: bool = Field(..., description="Whether significant drift was detected")
-    p_value: float = Field(..., description="KS-test p-value")
-    ks_statistic: float = Field(..., description="KS-test statistic")
-    emd_score: float = Field(..., description="Earth Mover's Distance (Wasserstein)")
-    normalized_emd: float = Field(..., description="EMD normalized by reference std deviation")
-    chart_data: list[HistogramBin] = Field(default=[], description="Histogram data for visualization")
-
-
-class DriftResponse(BaseModel):
-    """Response from the drift analysis endpoint."""
-    results: list[FeatureDriftResult] = Field(..., description="Per-feature drift analysis results")

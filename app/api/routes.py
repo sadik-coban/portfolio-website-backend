@@ -3,7 +3,6 @@ from fastapi import APIRouter, HTTPException, Query
 
 from app.models.schemas import PricePredictInput
 from app.services import lgb_service
-from app.services.data_service import get_snapshots
 from app.services.bi_service import get_bi_meta, get_bi_agg
 
 router = APIRouter()
@@ -30,22 +29,13 @@ def api_predict(input_data: PricePredictInput):
         return lgb_service.predict_price(input_data.model_dump())
     except FileNotFoundError as e:
         raise HTTPException(status_code=503, detail=f"Serving model unavailable: {e}")
-    except Exception as e:
+    except Exception:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Prediction failed.")
 
 
 # ─── Dashboard & Analytics ───────────────────────────────────────────
-
-@router.get(
-    "/api/snapshots",
-    tags=["Dashboard & Analytics"],
-    summary="List available data snapshot dates",
-    description="Returns the scrape (snapshot) dates with per-snapshot and cumulative (until) listing counts, for the dashboard time selector.",
-)
-def api_get_snapshots():
-    return get_snapshots()
 
 
 @router.get(

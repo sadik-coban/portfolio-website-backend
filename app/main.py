@@ -63,8 +63,7 @@ async def lifespan(app: FastAPI):
 
 tags_metadata = [
     {"name": "Prediction", "description": "Used-car price prediction (LightGBM · TF-IDF+SVD)."},
-    {"name": "Drift Detection", "description": "Distribution drift between two listing snapshots (KS-test + EMD)."},
-    {"name": "Dashboard & Analytics", "description": "BI dashboard aggregation + snapshot dates."},
+    {"name": "Dashboard & Analytics", "description": "BI dashboard aggregation."},
 ]
 
 # Interactive docs are a development tool, not a public surface. The frontend reaches
@@ -85,9 +84,7 @@ app = FastAPI(
         "and category maps and loaded from S3 into memory at boot. Trained on `log1p(price)`; "
         "returns a point estimate with a 90% conformal interval (≈ −13% / +15%).\n"
         "- 📈 **BI dashboard** — aggregation runs server-side; raw listing rows never "
-        "leave the backend.\n"
-        "- 📊 **Data drift** — KS test + Wasserstein distance between listing snapshots "
-        "(not between model versions).\n\n"
+        "leave the backend.\n\n"
         "**Scope.** Premium German segment, Turkish market, Jan–Jun 2026 snapshots. "
         "The 5-fold out-of-fold MAPE is 6.49%; the interval is a fixed band, so it "
         "under-covers the cheapest quartile (81.7% against a 90% target). "
