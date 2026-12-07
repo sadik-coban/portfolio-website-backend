@@ -17,6 +17,7 @@ import numpy as np
 
 from app.core.db import get_db_connection
 from app.services.data_service import TR_ROWS
+from app.services.segments import resolve_segment
 
 # ── constants (mirror compute.ts / build-bi-rows.mjs) ────────────────────
 SEG = ["B", "C", "D", "E", "F", "S"]
@@ -30,13 +31,6 @@ CURRENT_YEAR = 2026
 MATRIX_YEARS = [2021, 2022, 2023, 2024]
 BUCKETS = [(0, 2014, "≤2014"), (2015, 2016, "15–16"), (2017, 2018, "17–18"),
            (2019, 2020, "19–20"), (2021, 2022, "21–22"), (2023, 9999, "23+")]
-SEGMENT_MAP = {
-    "1 Serisi": "C", "2 Serisi": "C", "3 Serisi": "D", "4 Serisi": "D", "5 Serisi": "E",
-    "6 Serisi": "E", "7 Serisi": "F", "8 Serisi": "F",
-    "X1": "C", "X2": "C", "X3": "D", "X4": "D", "X5": "E", "X6": "E", "X7": "F", "Z4": "S",
-    "A1": "B", "A3": "C", "A4": "D", "A5": "D", "A6": "E", "A7": "E", "A8": "F",
-    "Q2": "C", "Q3": "C", "Q5": "D", "Q7": "F", "Q8": "F", "TT": "S", "R8": "S",
-}
 
 
 def _fuel_idx(f) -> int:
@@ -51,8 +45,9 @@ def _fuel_idx(f) -> int:
     return -1
 
 
-def _seg_idx(series) -> int:
-    return SEG.index(SEGMENT_MAP.get(series, "D"))
+def _seg_idx(series, model=None) -> int:
+    seg = resolve_segment(series, model) or "D"
+    return SEG.index(seg) if seg in SEG else SEG.index("D")
 
 
 def _brand_idx(b) -> int:
@@ -189,7 +184,7 @@ def load_rows(force: bool = False) -> dict:
         y_.append(int(y) if y is not None else -1)
         km_.append(int(km) if km is not None else -1)
         f_.append(_fuel_idx(fuel))
-        s_.append(_seg_idx(series))
+        s_.append(_seg_idx(series, model))
         b_.append(b)
         se_.append(se)
         ci_.append(ci)
@@ -215,7 +210,7 @@ def load_rows(force: bool = False) -> dict:
         "snapshots": [{"date": d, "n": int(n)} for d, n in snaps],
         "tramer_avg": int(tramer_avg) if tramer_avg is not None else 0,
         "tramer_n": int(tramer_n) if tramer_n is not None else 0,
-        "note": "TR-plated latest snapshot per ad_id; segment from series; server-side aggregation.",
+        "note": "TR-plated latest snapshot per ad_id; segment from series and model; server-side aggregation.",
     }
     _ROWS = {
         "cols": cols,

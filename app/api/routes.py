@@ -1,11 +1,9 @@
-from datetime import date
-from typing import Optional, Literal
+from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 
-from app.models.schemas import DriftResponse, PricePredictInput
+from app.models.schemas import PricePredictInput
 from app.services import lgb_service
 from app.services.data_service import get_snapshots
-from app.services.drift_service import get_data_drift
 from app.services.bi_service import get_bi_meta, get_bi_agg
 
 router = APIRouter()
@@ -36,37 +34,6 @@ def api_predict(input_data: PricePredictInput):
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
-
-
-# ─── Drift Detection ────────────────────────────────────────────────
-
-@router.get(
-    "/api/data-drift",
-    tags=["Drift Detection"],
-    summary="Data drift between two listing snapshots (not model)",
-    description=(
-        "Compares the LISTING data distribution between two snapshot dates "
-        "(car_listings time-slices) using KS-test + Earth Mover's Distance on numeric "
-        "features. Use /api/snapshots for valid dates. mode='specific' compares the raw "
-        "snapshots; mode='until' compares point-in-time states."
-    ),
-    response_model=DriftResponse,
-    responses={404: {"description": "No data for one or both snapshots"}, 500: {"description": "Analysis error"}},
-)
-def analyze_data_drift(
-    ref: date = Query(..., description="Reference snapshot date"),
-    curr: date = Query(..., description="Current snapshot date to compare"),
-    mode: Literal["specific", "until"] = Query("specific", description="'specific' = raw snapshot; 'until' = point-in-time as-of"),
-    brand: Optional[str] = Query(None, description="Filter to a specific brand (e.g. 'bmw')"),
-):
-    """Statistical drift analysis between two listing-data snapshots."""
-    try:
-        results = get_data_drift(ref, curr, mode=mode, brand=brand)
-        return {"results": results}
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analiz Hatası: {str(e)}")
 
 
 # ─── Dashboard & Analytics ───────────────────────────────────────────

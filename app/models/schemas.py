@@ -1,3 +1,4 @@
+from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -25,7 +26,7 @@ class PricePredictInput(BaseModel):
     model: str = Field(..., description="Model text, e.g. '520i Executive M Sport'")
     kb_body_type: str = Field(..., description="Sedan | Hatchback/5 | Hatchback/3 | Coupe | Cabrio | Station wagon | MPV")
     kb_drivetrain: str = Field(..., description="Arkadan İtiş | Önden Çekiş | 4WD (Sürekli) | AWD (Elektronik)")
-    segment: str = Field(..., description="B | C | D | E | F | S")
+    segment: Optional[str] = Field(None, description="B | C | D | E | F | S (auto-derived from series+model when resolvable)")
     kb_transmission: str = Field(..., description="Otomatik | Düz | Yarı Otomatik")
     kb_fuel: str = Field(..., description="Benzin | Dizel | LPG & Benzin | Hibrit")
     vehicle_age: int = Field(..., ge=0, le=60)

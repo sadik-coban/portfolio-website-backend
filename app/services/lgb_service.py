@@ -23,6 +23,7 @@ import numpy as np
 
 from app.core.config import settings
 from app.core.s3_client import download_to_tempfile
+from app.services.segments import resolve_segment
 
 _BUNDLE = None
 _LOCK = threading.Lock()
@@ -116,13 +117,22 @@ def _load_local_native():
 
 
 def _prepare_bundle(bundle: dict) -> dict:
-    """Compile bundled LightGBM text model string(s) once on load."""
+    """Compile bundled LightGBM text model string(s) and case-insensitive lookups once on load."""
     scale_mdl = bundle.get("CONFORMAL_SCALE_MODEL")
     if isinstance(scale_mdl, str):
         import lightgbm as lgb
         bundle["_scale_booster"] = lgb.Booster(model_str=scale_mdl)
     elif hasattr(scale_mdl, "predict"):
         bundle["_scale_booster"] = scale_mdl
+
+    comp_counts = bundle.get("COMPARABLE_COUNTS") or {}
+    if comp_counts and "_comp_counts_lower" not in bundle:
+        lower_map: dict[tuple[str, int], int] = {}
+        for k, cnt in comp_counts.items():
+            if isinstance(k, tuple) and len(k) == 2:
+                lk = (str(k[0]).strip().lower(), int(k[1]))
+                lower_map[lk] = lower_map.get(lk, 0) + int(cnt)
+        bundle["_comp_counts_lower"] = lower_map
     return bundle
 
 
@@ -181,10 +191,11 @@ def predict_price(inp: dict) -> dict:
     """inp: dict with CAT_FIELDS + NUM_FIELDS + 'model' + 'series'. Returns price + 90% interval."""
     b = load_model()
     cm, feat = b["cat_maps"], b["feat_cols"]
+    derived_segment = resolve_segment(inp.get("series"), inp.get("model"))
     row: dict = {}
     for c in b["CAT"]:
         m = cm[c]
-        raw_v = inp.get(c)
+        raw_v = derived_segment if (c == "segment" and derived_segment is not None) else inp.get(c)
         v = str(raw_v).strip() if raw_v is not None else ""
         if not v:
             v = "missing"
@@ -225,9 +236,18 @@ def predict_price(inp: dict) -> dict:
             else list(scale_cols_spec)
         )
         comp_counts = b.get("COMPARABLE_COUNTS") or {}
+        comp_lower = b.get("_comp_counts_lower")
+        if comp_lower is None and comp_counts:
+            _prepare_bundle(b)
+            comp_lower = b.get("_comp_counts_lower") or {}
         car_model = str(inp.get("model") or "").strip()
         car_age = int(round(float(row.get("vehicle_age", 0))))
-        n_comp = int(comp_counts.get((car_model, car_age), 0))
+        n_comp = int(
+            comp_counts.get(
+                (car_model, car_age),
+                (comp_lower or {}).get((car_model.lower(), car_age), 0),
+            )
+        )
         s_row = {**row, "log_pred": raw, "comparables": float(n_comp)}
         X_s = pd.DataFrame([[s_row[c] for c in scale_cols]], columns=scale_cols)
         s_floor = float(b.get("CONFORMAL_S_FLOOR", 0.02))
