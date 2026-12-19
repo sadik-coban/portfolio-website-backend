@@ -19,12 +19,21 @@ router = APIRouter()
         "+ preprocessing are downloaded from S3 on startup and held in memory. Returns a "
         "point estimate + a 90% conformal interval (the bundle's CONFORMAL_Q, ± q in log "
         "space ≈ −13% / +15%). Categoricals use the training vocabulary (Turkish); "
-        "model + series are free text (TF-IDF+SVD embedded server-side)."
+        "model + series are free text (TF-IDF+SVD embedded server-side). Usually also "
+        "returns `explanation`: this prediction's exact TreeSHAP breakdown in log1p(price) "
+        "space (base_price, base_log, pred_log, and feature groups sorted by "
+        "|log_contrib| with their pct_effect). The key is omitted when it can't be computed."
     ),
     responses={500: {"description": "Prediction error (model unavailable or bad input)"}},
 )
 def api_predict(input_data: PricePredictInput):
-    """Single-model price prediction from the in-memory LightGBM bundle."""
+    """Single-model price prediction from the in-memory LightGBM bundle.
+
+    The response may carry an optional `explanation` (exact TreeSHAP from LightGBM's
+    pred_contrib, grouped by feature family). No response_model is declared, so the dict
+    from predict_price goes out as-is; a failed explanation drops only that key, never the
+    prediction.
+    """
     try:
         return lgb_service.predict_price(input_data.model_dump())
     except FileNotFoundError as e:

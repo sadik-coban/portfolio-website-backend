@@ -14,16 +14,25 @@ The 90% interval is the bundle's own conformal margin (encoders.pkl → CONFORMA
 CONFORMAL_TANIM): q is the 90th percentile of the out-of-fold log errors, and the band is
 expm1(clip(pred ± q, 0, log1p(1.5e7))). One q for the whole market → about −13% / +15% around
 the estimate; it covers ~90% overall but less in the cheapest price quartile (technical report §8).
+
+Each prediction also carries an exact TreeSHAP breakdown (`explanation`), computed by LightGBM
+itself (predict(pred_contrib=True)) and summed into the offline SHAP notebook's feature groups.
+It is optional: when it can't be computed or doesn't add up, the key is simply left out.
 """
+import logging
 import os
 import pickle
+import re
 import threading
+from typing import Optional
 
 import numpy as np
 
 from app.core.config import settings
 from app.core.s3_client import download_to_tempfile
 from app.services.segments import resolve_segment
+
+logger = logging.getLogger(__name__)
 
 _BUNDLE = None
 _LOCK = threading.Lock()
@@ -41,6 +50,31 @@ NUM_FIELDS = ["vehicle_age", "gb_mileage", "power_hp_val", "engine_cc_val",
               "bumper_changed", "bumper_painted", "bumper_local", "is_heavy_damaged"]
 PRICE_CAP_LOG = float(np.log1p(1.5e7))  # training clip: ₺15M
 COVERAGE_PCT = 90  # CONFORMAL_Q is the 90th percentile of |OOF log error| (CONFORMAL_TANIM)
+
+# Explanation groups. The keys mirror the offline SHAP notebook and the frontend labels them
+# verbatim, so do not rename them. The model_*/series_* SVD dimensions are matched by pattern (their
+# count follows the bundle); a feat_cols column that fits none of these goes to "other".
+EXPLAIN_GROUPS: dict[str, tuple[str, ...]] = {
+    "vehicle_age": ("vehicle_age",),
+    "gb_mileage": ("gb_mileage",),
+    "engine": ("power_hp_val", "engine_cc_val"),
+    "damage": ("roof_state", "hood_state", "trunk_state",
+               "door_changed", "door_painted", "door_local",
+               "fender_changed", "fender_painted", "fender_local",
+               "bumper_changed", "bumper_painted", "bumper_local", "is_heavy_damaged"),
+    "segment": ("segment",),
+    "kb_body_type": ("kb_body_type",),
+    "kb_drivetrain": ("kb_drivetrain",),
+    "kb_transmission": ("kb_transmission",),
+    "kb_fuel": ("kb_fuel",),
+    "brand": ("brand",),
+}
+_EXPLAIN_COL_GROUP = {c: g for g, cols in EXPLAIN_GROUPS.items() for c in cols}
+_EMBED_COL_RE = re.compile(r"(?:model|series)_\d+")
+# Log values ship at 6 decimals: base + up to ~12 rounded groups stays within ~7e-6 of the raw
+# model output, well inside the 1e-4 additivity guard.
+EXPLAIN_DECIMALS = 6
+EXPLAIN_ADDITIVITY_TOL = 1e-4
 
 
 def _assert_bundle_matches_schema(bundle) -> None:
@@ -187,8 +221,84 @@ def _embed(bundle, col: str, text: str) -> np.ndarray:
     return np.asarray(x)[0]
 
 
+def _explain_group(col: str) -> str:
+    """Explanation group of one feat_cols column ("other" when none fits)."""
+    group = _EXPLAIN_COL_GROUP.get(col)
+    if group is not None:
+        return group
+    if col in ("model", "series") or _EMBED_COL_RE.fullmatch(col):
+        return "model_series"
+    return "other"
+
+
+def _round_log(v: float) -> float:
+    # `+ 0.0` turns a rounded -0.0 into 0.0, so a zero contribution never ships as "-0.0".
+    return round(float(v), EXPLAIN_DECIMALS) + 0.0
+
+
+def _compute_explanation(model, X, feat_cols, to_price) -> Optional[dict]:
+    """Exact TreeSHAP for this one prediction, summed into EXPLAIN_GROUPS. Never raises.
+
+    LightGBM computes it natively, so there is no `shap` dependency: predict(X,
+    pred_contrib=True) gives one row of len(feat_cols) + 1 values in log1p(price) space, the
+    per-column contributions in feat_cols order followed by the expected value (base_log). The
+    native Booster (local / S3 native bundle) and the LGBMRegressor wrapper (combined-pickle
+    rollback) both take the flag. Anything else raises here (a fallback model type) or fails
+    the additivity guard (an objective whose output isn't the raw score), and returns None.
+
+    X has to be the very frame the price came from (same columns, dtypes and label-encoded
+    categoricals), otherwise the contributions explain some other prediction.
+
+    Returns None instead of an explanation that doesn't add up: base_log + Σ group log_contrib
+    must reproduce the raw, unclipped model output within EXPLAIN_ADDITIVITY_TOL. The
+    explanation is an extra, so failing it must never fail the prediction.
+    """
+    try:
+        n = len(feat_cols)
+        contrib = np.asarray(model.predict(X, pred_contrib=True), dtype=float)
+        if contrib.shape != (1, n + 1):
+            raise ValueError(f"pred_contrib shape {contrib.shape}, expected (1, {n + 1})")
+        row = contrib[0]
+        if not np.isfinite(row).all():
+            raise ValueError("non-finite contribution")
+        base_log = float(row[n])
+
+        sums: dict[str, float] = {}
+        for col, v in zip(feat_cols, row[:n]):
+            key = _explain_group(col)
+            sums[key] = sums.get(key, 0.0) + float(v)
+        groups = []
+        for key, total in sums.items():
+            log_contrib = _round_log(total)
+            # From the rounded value, so the payload reproduces its own pct_effect exactly.
+            pct = round(float(np.expm1(log_contrib)) * 100.0, 1) + 0.0
+            groups.append({"key": key, "log_contrib": log_contrib, "pct_effect": pct})
+        groups.sort(key=lambda g: abs(g["log_contrib"]), reverse=True)
+
+        base_r = _round_log(base_log)
+        pred_raw = float(model.predict(X)[0])
+        gap = abs(base_r + sum(g["log_contrib"] for g in groups) - pred_raw)
+        if not gap < EXPLAIN_ADDITIVITY_TOL:  # `not <` also catches NaN
+            logger.warning(
+                "Explanation omitted: base + contributions misses the model output by %.3g "
+                "(tolerance %g).", gap, EXPLAIN_ADDITIVITY_TOL,
+            )
+            return None
+        return {
+            "method": "exact_treeshap",
+            "base_price": to_price(base_log),
+            "base_log": base_r,
+            "pred_log": _round_log(base_log + float(row[:n].sum())),
+            "groups": groups,
+        }
+    except Exception as e:
+        logger.warning("Explanation omitted (%s: %s).", type(e).__name__, e)
+        return None
+
+
 def predict_price(inp: dict) -> dict:
-    """inp: dict with CAT_FIELDS + NUM_FIELDS + 'model' + 'series'. Returns price + 90% interval."""
+    """inp: dict with CAT_FIELDS + NUM_FIELDS + 'model' + 'series'. Returns price + 90% interval,
+    plus an optional exact TreeSHAP `explanation` (see _compute_explanation)."""
     b = load_model()
     cm, feat = b["cat_maps"], b["feat_cols"]
     derived_segment = resolve_segment(inp.get("series"), inp.get("model"))
@@ -289,4 +399,8 @@ def predict_price(inp: dict) -> dict:
     }
     if confidence is not None:
         out["confidence"] = confidence
+    # Same X as the price above → the contributions explain exactly this prediction.
+    explanation = _compute_explanation(b["model"], X, feat, to_price)
+    if explanation is not None:
+        out["explanation"] = explanation
     return out
